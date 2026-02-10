@@ -1,0 +1,205 @@
+import { CookbookLink } from '../../components/CookbookLink'
+
+# On-Policy Distillation
+
+On-policy distillation trains a student model to match a teacher model by minimizing the KL divergence between their output distributions. Unlike off-policy distillation (where the student trains on fixed teacher-generated data), on-policy distillation samples from the **student** at each step and asks: "how different is the student's distribution from the teacher's here?"
+
+This is useful when you want to recover capabilities lost during supervised fine-tuning (e.g., instruction following after training on reasoning data), or to transfer knowledge from a larger teacher to a smaller student without needing correctness rewards.
+
+For full runnable scripts, see <CookbookLink path="tinker_cookbook/recipes/distillation">recipes/distillation/</CookbookLink>.
+
+---
+
+## The Core Idea
+
+Each training step:
+
+1. **Sample** completions from the student model (on-policy)
+2. **Score** those completions by computing KL divergence against the teacher
+3. **Update** the student to reduce that divergence
+
+The environment returns **zero reward** — all learning signal comes from the KL penalty against the teacher.
+
+---
+
+## The Loss Function
+
+The loss is a policy gradient objective where the "advantage" is the negative reverse KL divergence at each token:
+
+$$
+\text{advantage}_t = -\lambda \cdot \underbrace{(\log p_{\text{student}}(x_t) - \log p_{\text{teacher}}(x_t))}_{\text{reverse KL at token } t}
+$$
+
+where $\lambda$ is `kl_penalty_coef`. This is then passed to `importance_sampling` (or `ppo`) as the advantage:
+
+$$
+\mathcal{L}(\theta) = -\sum_t \frac{p_\theta(x_t)}{q(x_t)} \cdot \text{advantage}_t
+$$
+
+where $q$ is the sampling distribution (the student at sampling time) and $p_\theta$ is the current learner. In code, the KL computation looks like this (simplified from <CookbookLink path="tinker_cookbook/distillation/train_on_policy.py">distillation/train_on_policy.py</CookbookLink>):
+
+```python
+# Get teacher's logprobs for the student-generated sequence
+teacher_logprobs = await teacher_client.compute_logprobs_async(full_sequence)
+
+# Reverse KL: log p_student - log p_teacher
+sampled_logprobs = datum.loss_fn_inputs["logprobs"].to_torch()
+reverse_kl = (sampled_logprobs - torch.tensor(teacher_logprobs[1:])) * mask
+
+# Advantage = negative KL (minimize divergence)
+kl_advantages = -kl_penalty_coef * reverse_kl
+
+# Add to the datum's advantages (which start at 0 since env gives no reward)
+datum.loss_fn_inputs["advantages"] = TensorData.from_torch(
+    datum.loss_fn_inputs["advantages"].to_torch() + kl_advantages
+)
+```
+
+Then the standard `importance_sampling` loss handles the rest:
+
+```python
+fwd_bwd_result = await training_client.forward_backward_async(
+    data, loss_fn="importance_sampling"
+)
+```
+
+---
+
+## Minimal Training Loop
+
+Here's the essential structure, stripping away logging, evaluation, and checkpointing:
+
+```python
+import asyncio
+import tinker
+import torch
+from tinker import TensorData
+
+async def on_policy_distillation():
+    # --- Setup ---
+    service_client = tinker.ServiceClient()
+    training_client = await service_client.create_lora_training_client_async(
+        "Qwen/Qwen3-8B-Base", rank=128
+    )
+
+    # Load a pre-trained student (e.g., after SFT on reasoning data)
+    future = await training_client.load_state_with_optimizer_async(
+        "tinker://<your-sft-checkpoint>/weights/final"
+    )
+    await future.result_async()
+
+    # Teacher: a capable model we want the student to imitate
+    teacher_client = service_client.create_sampling_client(
+        base_model="Qwen/Qwen3-32B"
+    )
+
+    # Get initial sampling client (student)
+    sampling_client = await training_client.save_weights_and_get_sampling_client_async(
+        "step_0"
+    )
+
+    kl_penalty_coef = 1.0
+    learning_rate = 1e-4
+    prompts = ["Solve: what is 2+2?", "Explain photosynthesis.", ...]
+
+    # --- Training loop ---
+    for step, prompt in enumerate(prompts):
+        # 1. Sample from the student
+        prompt_input = renderer.build_generation_prompt(
+            [{"role": "user", "content": prompt}]
+        )
+        sample_response = await sampling_client.sample_async(
+            prompt_input,
+            num_samples=1,
+            sampling_params=tinker.SamplingParams(
+                max_tokens=4096, temperature=1.0
+            ),
+        )
+        # sample_response contains tokens, logprobs, etc.
+
+        # 2. Build the training datum (from RL rollout machinery)
+        #    In practice, use do_group_rollout() which handles this.
+        #    The datum has: model_input, target_tokens, logprobs,
+        #    advantages (initialized to 0), mask
+
+        # 3. Compute teacher logprobs for the student's completion
+        full_sequence = datum.model_input.append_int(
+            datum.loss_fn_inputs["target_tokens"].data[-1]
+        )
+        teacher_logprobs = await teacher_client.compute_logprobs_async(
+            full_sequence
+        )
+
+        # 4. Compute KL advantage
+        student_logprobs = datum.loss_fn_inputs["logprobs"].to_torch()
+        mask = datum.loss_fn_inputs["mask"].to_torch().float()
+        reverse_kl = (student_logprobs - torch.tensor(teacher_logprobs[1:])) * mask
+        kl_advantages = -kl_penalty_coef * mask * reverse_kl
+
+        datum.loss_fn_inputs["advantages"] = TensorData.from_torch(
+            datum.loss_fn_inputs["advantages"].to_torch() + kl_advantages
+        )
+
+        # 5. Train: forward_backward + optimizer step
+        fwd_bwd_future = await training_client.forward_backward_async(
+            [datum], loss_fn="importance_sampling"
+        )
+        optim_future = await training_client.optim_step_async(
+            tinker.AdamParams(learning_rate=learning_rate)
+        )
+        await fwd_bwd_future.result_async()
+        await optim_future.result_async()
+
+        # 6. Update sampling client to reflect new weights
+        sampling_client = await training_client.save_weights_and_get_sampling_client_async(
+            f"step_{step + 1}"
+        )
+
+asyncio.run(on_policy_distillation())
+```
+
+---
+
+## Running the Full Recipe
+
+The cookbook provides a complete implementation with batched rollouts, multi-teacher support, evaluation, and checkpointing:
+
+```bash
+python -m tinker_cookbook.recipes.distillation.on_policy_distillation \
+    model_name=Qwen/Qwen3-8B-Base \
+    load_checkpoint_path=tinker://<your-sft-checkpoint>/weights/final \
+    dataset=deepmath \
+    learning_rate=1e-4 \
+    groups_per_batch=512 \
+    lora_rank=128 \
+    temperature=1.0 \
+    kl_penalty_coef=1.0 \
+    wandb_project=cookbook_distillation
+```
+
+See <CookbookLink path="tinker_cookbook/recipes/distillation/README.md">recipes/distillation/README.md</CookbookLink> for checkpoint paths and full reproduction instructions.
+
+---
+
+## Key Parameters
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `kl_penalty_coef` | `1.0` | Scale of the KL penalty. Higher = stronger pull toward teacher. |
+| `kl_discount_factor` | `0.0` | Discount for future KL (0 = no discounting). Rarely helps. |
+| `temperature` | `1.0` | Sampling temperature for student rollouts. |
+| `loss_fn` | `"importance_sampling"` | Policy gradient loss. Can also use `"ppo"` or `"cispo"`. |
+| `learning_rate` | — | `1e-4` for LoRA, `5e-5` for full fine-tuning. |
+
+---
+
+## How It Differs from Other Approaches
+
+| Approach | Data source | Loss | Signal |
+|----------|-------------|------|--------|
+| **Off-policy distillation (SFT)** | Teacher generates completions | Cross-entropy on teacher outputs | Fixed dataset |
+| **On-policy distillation** | Student generates completions | Policy gradient with KL advantage | KL(student \|\| teacher) per step |
+| **RL (RLVR)** | Student generates completions | Policy gradient with reward advantage | Correctness reward |
+| **Prompt distillation** | Teacher (with prompt) generates | Cross-entropy on teacher outputs | Fixed dataset |
+
+On-policy distillation is most useful as a second stage after SFT, recovering general capabilities while retaining specialized ones.
